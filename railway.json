@@ -1,0 +1,4 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "deploy": { "startCommand": "python eliot_son.py", "restartPolicyType": "ON_FAILURE" }
+}
