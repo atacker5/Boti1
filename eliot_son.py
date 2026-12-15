@@ -3241,6 +3241,7 @@ async def _get_owner_user_client():
         os.chmod(TELETHON_SESSION_PATH, 0o600)
     except OSError:
         pass
+    await _ensure_owner_listener()
     return owner_user_client
 
 
@@ -3280,6 +3281,53 @@ async def _delete_owner_session():
             pass
 
 
+async def _ensure_owner_listener():
+    """Make the owner's own account react to 'add here' typed in any group."""
+    try:
+        from telethon import events
+    except ImportError:
+        return
+    client = owner_user_client
+    if client is None or getattr(client, "_add_here_listener", False):
+        return
+    if not await client.is_user_authorized():
+        return
+
+    async def on_message(event):
+        try:
+            if not event.is_group:
+                return
+            if not (event.out or event.sender_id == MAIN_ADMIN_ID):
+                return
+            if not ADD_HERE_RE.match(event.raw_text or ""):
+                return
+            print(f"▶️ add here seen by account session: chat={event.chat_id}")
+            chat = await event.get_chat()
+            title = getattr(chat, "title", None)
+            try:
+                await event.delete()
+            except Exception:
+                pass
+
+            async def report(text):
+                app = bot_manager.applications.get(MAIN_BOT_TOKEN) if bot_manager else None
+                if app is not None:
+                    try:
+                        await app.bot.send_message(chat_id=MAIN_ADMIN_ID, text=text)
+                        return
+                    except Exception as error:
+                        print(f"Main Bot report failed: {type(error).__name__}: {error}")
+                await client.send_message("me", text)
+
+            await _add_remote_bots_to_chat(event.chat_id, title, True, report, entity=chat)
+        except Exception as error:
+            print(f"❌ add here listener error: {type(error).__name__}: {error}")
+
+    client.add_event_handler(on_message, events.NewMessage())
+    client._add_here_listener = True
+    print("👂 Account session is listening for add here")
+
+
 async def _report_add_here(context, report):
     try:
         await context.bot.send_message(chat_id=MAIN_ADMIN_ID, text=report)
@@ -3287,7 +3335,21 @@ async def _report_add_here(context, report):
         print(f"Main Bot report failed: {type(error).__name__}: {error}")
 
 
+_add_here_running = {}
+ADD_HERE_RE = re.compile(r"^\s*[!/]?add\s*here(@\w+)?\s*$", re.IGNORECASE)
+
+
 async def _run_add_here(update, context):
+    """Bot-side trigger: delegate to the shared implementation."""
+    chat = update.effective_chat
+    chat_id = chat.id if chat else None
+    is_group = bool(chat and chat.type in ("group", "supergroup"))
+    async def report(text):
+        await _report_add_here(context, text)
+    await _add_remote_bots_to_chat(chat_id, getattr(chat, "title", None), is_group, report)
+
+
+async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entity=None):
     """Invite every eligible registered remote bot using the owner's authorized session.
 
     Invites are sequential and stop on Telegram FloodWait/rate-limit responses.
@@ -3302,29 +3364,32 @@ async def _run_add_here(update, context):
             FloodWaitError,
         )
     except ImportError:
-        await _report_add_here(context, "❌ Telethon نصب نیست.")
+        await report("❌ Telethon نصب نیست.")
         return
+
+    if chat_id is None or not is_group:
+        await report("❌ دستور add here فقط داخل گروه قابل اجراست.")
+        return
+
+    # Both the bot and the account listener may see the same message; run once per group.
+    now = time.time()
+    if now - _add_here_running.get(chat_id, 0) < 30:
+        return
+    _add_here_running[chat_id] = now
 
     client = await _get_owner_user_client()
-    chat = update.effective_chat
-    if not chat or chat.type not in ("group", "supergroup"):
-        await _report_add_here(context, "❌ دستور add here فقط داخل گروه قابل اجراست.")
-        return
-
-    print(f"▶️ add here: chat={chat.id} type={chat.type}")
+    print(f"▶️ add here: chat={chat_id}")
     try:
-        try:
-            entity = await client.get_entity(int(chat.id))
-        except ValueError:
-            # A fresh user session has an empty entity cache; load dialogs, then retry.
-            await client.get_dialogs()
-            entity = await client.get_entity(int(chat.id))
+        if entity is None:
+            try:
+                entity = await client.get_entity(int(chat_id))
+            except ValueError:
+                # A fresh user session has an empty entity cache; load dialogs, then retry.
+                await client.get_dialogs()
+                entity = await client.get_entity(int(chat_id))
     except Exception as error:
-        print(f"❌ add here: session cannot see group {chat.id}: {type(error).__name__}: {error}")
-        await _report_add_here(
-            context,
-            f"❌ Session به گروه دسترسی ندارد: {type(error).__name__}: {str(error)[:160]}",
-        )
+        print(f"❌ add here: session cannot see group {chat_id}: {type(error).__name__}: {error}")
+        await report(f"❌ Session به گروه دسترسی ندارد: {type(error).__name__}: {str(error)[:160]}")
         return
 
     async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
@@ -3335,7 +3400,7 @@ async def _run_add_here(update, context):
         candidates = await cur.fetchall()
 
     if not candidates:
-        await _report_add_here(context, "ℹ️ هیچ ربات ریموت فعالی ثبت نشده است.")
+        await report("ℹ️ هیچ ربات ریموت فعالی ثبت نشده است.")
         return
 
     added = []
@@ -3380,7 +3445,7 @@ async def _run_add_here(update, context):
             detail = f"{type(error).__name__}: {str(error)[:140]}"
             failed.append(f"@{username} (ID: {candidate_id}) — {detail}")
 
-    group_name = getattr(chat, "title", None) or str(chat.id)
+    group_name = group_title or str(chat_id)
     report_lines = [
         f"📋 گزارش add here برای گروه: {group_name}",
         f"✅ اضافه‌شده: {len(added)}",
@@ -3398,7 +3463,7 @@ async def _run_add_here(update, context):
         report_lines.append("\nموارد ردشده یا ناموفق:\n" + "\n".join(details[:30]))
     if len(added) > 40 or len(already) > 20 or len(skipped) + len(failed) > 30:
         report_lines.append("… جزئیات بیشتر به‌دلیل محدودیت طول پیام نمایش داده نشد.")
-    await _report_add_here(context, "\n".join(report_lines))
+    await report("\n".join(report_lines))
 
 
 async def handle_message(update, context):
@@ -4151,6 +4216,7 @@ async def handle_main_remote_input(update, context):
                 try:
                     await owner_user_client.sign_in(phone=session["phone"], code=value, phone_code_hash=session["phone_code_hash"])
                     remote_sessions.pop(MAIN_ADMIN_ID, None)
+                    await _ensure_owner_listener()
                     await reply_styled(msg, "✅ Session ساخته و ذخیره شد.", parse_mode=None)
                 except SessionPasswordNeededError:
                     session["step"] = "telethon_password"
@@ -4158,6 +4224,7 @@ async def handle_main_remote_input(update, context):
             else:
                 await owner_user_client.sign_in(password=value)
                 remote_sessions.pop(MAIN_ADMIN_ID, None)
+                await _ensure_owner_listener()
                 await reply_styled(msg, "✅ Session ساخته و ذخیره شد.", parse_mode=None)
         except Exception as error:
             await reply_styled(msg, f"❌ ورود ناموفق بود: {type(error).__name__}: {str(error)[:200]}", parse_mode=None)
@@ -6181,6 +6248,11 @@ async def main():
     await resume_fosh_tasks_for_bot(app.bot, bid)
     bot_manager.start_watchdog()
     print("✅ Main Bot polling is running")
+    if TELETHON_API_ID and TELETHON_API_HASH and await _owner_session_state() == "ok":
+        try:
+            await _ensure_owner_listener()
+        except Exception as e:
+            print(f"⚠️ Account listener failed to start: {type(e).__name__}: {e}")
 
     global backup_task
     if backup_task is None or backup_task.done():
