@@ -3311,9 +3311,16 @@ async def _run_add_here(update, context):
         await _report_add_here(context, "❌ دستور add here فقط داخل گروه قابل اجراست.")
         return
 
+    print(f"▶️ add here: chat={chat.id} type={chat.type}")
     try:
-        entity = await client.get_entity(int(chat.id))
+        try:
+            entity = await client.get_entity(int(chat.id))
+        except ValueError:
+            # A fresh user session has an empty entity cache; load dialogs, then retry.
+            await client.get_dialogs()
+            entity = await client.get_entity(int(chat.id))
     except Exception as error:
+        print(f"❌ add here: session cannot see group {chat.id}: {type(error).__name__}: {error}")
         await _report_add_here(
             context,
             f"❌ Session به گروه دسترسی ندارد: {type(error).__name__}: {str(error)[:160]}",
@@ -3434,6 +3441,7 @@ async def handle_message(update, context):
             await reply_styled(message, "شماره تلفن اکانت را با کد کشور ارسال کنید. برای لغو /cancel", parse_mode=None)
         return
     if re.sub(r"[\s@]+.*$", "", command_source.strip().lower()).lstrip("!/") == "addhere" or re.sub(r"\s+", "", command_source.strip().lower()).lstrip("!/") == "addhere" or re.fullmatch(r"[!/]?add\s*here(@\w+)?", command_source.strip().lower()):
+        print(f"▶️ add here received: user={user_id} chat={chat_id} main_bot={getattr(context.bot, 'token', None) == MAIN_BOT_TOKEN}")
         if getattr(context.bot, "token", None) == MAIN_BOT_TOKEN and user_id == MAIN_ADMIN_ID:
             try:
                 await message.delete()
