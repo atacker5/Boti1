@@ -3244,6 +3244,42 @@ async def _get_owner_user_client():
     return owner_user_client
 
 
+async def _owner_session_state():
+    """'ok' = authorized, 'dead' = file exists but not authorized/revoked, 'none' = no session."""
+    global owner_user_client
+    exists = any(os.path.exists(TELETHON_SESSION_PATH + ext) for ext in (".session", ""))
+    if not exists and owner_user_client is None:
+        return "none"
+    try:
+        from telethon import TelegramClient
+        if owner_user_client is None:
+            owner_user_client = TelegramClient(TELETHON_SESSION_PATH, int(TELETHON_API_ID), TELETHON_API_HASH)
+        if not owner_user_client.is_connected():
+            await owner_user_client.connect()
+        if await owner_user_client.is_user_authorized():
+            return "ok"
+    except Exception as error:
+        print(f"Session check failed: {type(error).__name__}: {error}")
+        if isinstance(error, (OSError, asyncio.TimeoutError, ConnectionError)):
+            return "ok" if exists else "none"
+    return "dead" if exists else "none"
+
+
+async def _delete_owner_session():
+    global owner_user_client
+    client, owner_user_client = owner_user_client, None
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    for ext in (".session", ".session-journal", ".session-wal", ".session-shm"):
+        try:
+            os.remove(TELETHON_SESSION_PATH.removesuffix(".session") + ext)
+        except OSError:
+            pass
+
+
 async def _report_add_here(context, report):
     try:
         await context.bot.send_message(chat_id=MAIN_ADMIN_ID, text=report)
@@ -3347,15 +3383,15 @@ async def _run_add_here(update, context):
     if stopped_by_limit:
         report_lines.append(f"⏸ {stopped_by_limit}")
     if added:
-        report_lines.append("\\nربات‌های اضافه‌شده:\\n" + "\\n".join(added[:40]))
+        report_lines.append("\nربات‌های اضافه‌شده:\n" + "\n".join(added[:40]))
     if already:
-        report_lines.append("\\nاز قبل عضو بودند:\\n" + "\\n".join(already[:20]))
+        report_lines.append("\nاز قبل عضو بودند:\n" + "\n".join(already[:20]))
     if skipped or failed:
         details = skipped + failed
-        report_lines.append("\\nموارد ردشده یا ناموفق:\\n" + "\\n".join(details[:30]))
+        report_lines.append("\nموارد ردشده یا ناموفق:\n" + "\n".join(details[:30]))
     if len(added) > 40 or len(already) > 20 or len(skipped) + len(failed) > 30:
         report_lines.append("… جزئیات بیشتر به‌دلیل محدودیت طول پیام نمایش داده نشد.")
-    await _report_add_here(context, "\\n".join(report_lines))
+    await _report_add_here(context, "\n".join(report_lines))
 
 
 async def handle_message(update, context):
@@ -3387,10 +3423,17 @@ async def handle_message(update, context):
         if not TELETHON_API_ID or not TELETHON_API_HASH:
             await reply_styled(message, "ابتدا TELETHON_API_ID و TELETHON_API_HASH را در محیط اجرا تنظیم کنید.", parse_mode=None)
         else:
+            state = await _owner_session_state()
+            if state == "ok":
+                await reply_styled(message, "✅ Session از قبل ساخته شده و آنلاین است؛ نیازی به ساخت دوباره نیست.", parse_mode=None)
+                return
+            if state == "dead":
+                await _delete_owner_session()
+                await reply_styled(message, "🗑 Session قبلی آفلاین/نامعتبر بود و حذف شد.", parse_mode=None)
             remote_sessions[MAIN_ADMIN_ID] = {"step": "telethon_phone"}
             await reply_styled(message, "شماره تلفن اکانت را با کد کشور ارسال کنید. برای لغو /cancel", parse_mode=None)
         return
-    if command_source.strip().lower() == "add here":
+    if re.sub(r"[\s@]+.*$", "", command_source.strip().lower()).lstrip("!/") == "addhere" or re.sub(r"\s+", "", command_source.strip().lower()).lstrip("!/") == "addhere" or re.fullmatch(r"[!/]?add\s*here(@\w+)?", command_source.strip().lower()):
         if getattr(context.bot, "token", None) == MAIN_BOT_TOKEN and user_id == MAIN_ADMIN_ID:
             try:
                 await message.delete()
@@ -4069,7 +4112,7 @@ async def handle_main_remote_input(update, context):
                                                                              
                                                                                 
 
-    if value.lower() == "/cancel":
+    if re.fullmatch(r"[/!]cancel?le?(@\w+)?", value.lower()) or value.lower().split("@")[0] in ("/cancel", "/cancle", "!cancel", "!cancle"):
         remote_sessions.pop(MAIN_ADMIN_ID, None)
         await reply_styled(msg, "❌ عملیات لغو شد.")
         return True
@@ -5813,6 +5856,7 @@ class BotManager:
                         print(f"🚨 BOT CONFLICT for {bot_id}: another process/instance is polling this token. Stop the other instance.")
                     print(f"❌ Restart attempt {attempt}/5 failed for {bot_id}: {type(e).__name__}: {e}")
 
+                    await asyncio.sleep(delay)
                     delay = min(delay * 2, 60)
             print(f"🚨 Bot {bot_id} could not be recovered now; watchdog will retry.")
             return False
@@ -5887,6 +5931,7 @@ class BotManager:
                 await self.enforce_expired_remote_subscriptions()
                 apps = list(self.applications.items())
                 await asyncio.gather(*(check_one(token, app) for token, app in apps))
+                await self.revive_missing_bots()
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 break
@@ -5894,6 +5939,42 @@ class BotManager:
                 print(f"❌ Watchdog error: {type(error).__name__}: {error}")
                 await asyncio.sleep(10)
         print("🛡️ Bot watchdog stopped")
+
+    async def revive_missing_bots(self):
+        """Retry registered bots that are not running (failed start or failed recovery)."""
+        if not hasattr(self, "_revive_state"):
+            self._revive_state = {}
+        now = time.time()
+        try:
+            bots = await get_all_bots()
+        except Exception as error:
+            print(f"⚠️ revive: cannot read bots: {type(error).__name__}: {error}")
+            return
+        for bot in bots:
+            token, bid = bot['token'], bot['bot_id']
+            if token in self.applications or self.stopping:
+                continue
+            if token != self.main_token:
+                scope = await get_remote_scope(bid)
+                if scope:
+                    root_id = scope["root_bot_id"]
+                    if await _is_remote_subscription_expired(int(root_id)) or not await get_remote_scope_state(root_id):
+                        continue
+            fails, next_try = self._revive_state.get(token, (0, 0))
+            if now < next_try:
+                continue
+            print(f"🔁 Reviving offline bot {bid}")
+            ok = False
+            try:
+                ok = bool(await asyncio.wait_for(self._create_and_start(token, bid), timeout=60))
+            except Exception as error:
+                print(f"❌ Revive failed for {bid}: {type(error).__name__}: {error}")
+            if ok:
+                self._revive_state.pop(token, None)
+                print(f"✅ Bot revived: {bid}")
+            else:
+                fails += 1
+                self._revive_state[token] = (fails, now + min(30 * 2 ** min(fails, 5), 900))
 
     def start_watchdog(self):
         if self.monitor_task is None or self.monitor_task.done():
