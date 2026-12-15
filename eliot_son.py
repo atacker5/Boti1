@@ -3392,10 +3392,20 @@ async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entit
         await report(f"❌ Session به گروه دسترسی ندارد: {type(error).__name__}: {str(error)[:160]}")
         return
 
+    # Only the owner's own (main) remote: bots whose root is the Main Bot.
+    # Bots that belong to other remotes (other owners) are never invited.
+    main_row = await get_bot_by_token(MAIN_BOT_TOKEN)
+    if not main_row:
+        await report("❌ Main Bot در دیتابیس پیدا نشد.")
+        return
+    main_root_id = int(main_row["bot_id"])
     async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
         cur = await db.execute(
-            "SELECT bot_id, username, token FROM bots WHERE is_active=1 AND token != ? ORDER BY bot_id",
-            (MAIN_BOT_TOKEN,),
+            "SELECT b.bot_id, b.username, b.token FROM bots b "
+            "JOIN remote_bot_links l ON l.bot_id = b.bot_id "
+            "WHERE b.is_active=1 AND b.token != ? AND l.root_bot_id = ? "
+            "ORDER BY b.bot_id",
+            (MAIN_BOT_TOKEN, main_root_id),
         )
         rows = await cur.fetchall()
 
