@@ -3394,10 +3394,35 @@ async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entit
 
     async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
         cur = await db.execute(
-            "SELECT bot_id, username FROM bots WHERE is_active=1 AND token != ? ORDER BY bot_id",
+            "SELECT bot_id, username, token FROM bots WHERE is_active=1 AND token != ? ORDER BY bot_id",
             (MAIN_BOT_TOKEN,),
         )
-        candidates = await cur.fetchall()
+        rows = await cur.fetchall()
+
+    # Usernames are not stored when a bot is registered, so resolve them from Telegram
+    # (running application first, then getMe) and save them for next time.
+    candidates = []
+    resolved = {}
+    for bot_row_id, username, bot_token in rows:
+        if not username:
+            running = bot_manager.applications.get(bot_token) if bot_manager else None
+            username = getattr(getattr(running, "bot", None), "username", None)
+            if not username:
+                try:
+                    from telegram import Bot
+                    async with Bot(bot_token) as tmp_bot:
+                        username = (await asyncio.wait_for(tmp_bot.get_me(), timeout=15)).username
+                except Exception as error:
+                    print(f"❌ add here: getMe failed for bot {bot_row_id}: {type(error).__name__}")
+            if username:
+                resolved[bot_row_id] = username
+        candidates.append((bot_row_id, username))
+    if resolved:
+        async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
+            for bid_, uname_ in resolved.items():
+                await db.execute("UPDATE bots SET username=? WHERE bot_id=?", (uname_, bid_))
+            await db.commit()
+    print(f"add here: {len(candidates)} remote bots, {sum(1 for _, u in candidates if u)} with username")
 
     if not candidates:
         await report("ℹ️ هیچ ربات ریموت فعالی ثبت نشده است.")
@@ -3412,6 +3437,7 @@ async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entit
     for candidate_id, username in candidates:
         if not username:
             skipped.append(f"ID {candidate_id}: نام کاربری ثبت نشده")
+            print(f"⚠️ add here: bot {candidate_id} has no username")
             continue
 
         try:
