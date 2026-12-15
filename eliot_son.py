@@ -3415,7 +3415,8 @@ async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entit
             continue
 
         try:
-            bot_entity = await client.get_entity("@" + username.lstrip("@"))
+            print(f"➡️ add here: inviting @{username} (bot {candidate_id}) to {chat_id}")
+            bot_entity = await asyncio.wait_for(client.get_entity("@" + username.lstrip("@")), timeout=30)
             try:
                 await client.get_permissions(entity, bot_entity)
                 already.append(f"@{username} (ID: {candidate_id})")
@@ -3426,9 +3427,10 @@ async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entit
             if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
                 await client(InviteToChannelRequest(entity, [bot_entity]))
             else:
-                await client(AddChatUserRequest(entity, bot_entity, fwd_limit=0))
+                await client(AddChatUserRequest(int(getattr(entity, "id", chat_id)), bot_entity, fwd_limit=0))
 
             added.append(f"@{username} (ID: {candidate_id})")
+            print(f"✅ add here: added @{username}")
             # A modest pause avoids hammering Telegram; FloodWait is always respected.
             await asyncio.sleep(1)
 
@@ -3444,7 +3446,9 @@ async def _add_remote_bots_to_chat(chat_id, group_title, is_group, report, entit
         except Exception as error:
             detail = f"{type(error).__name__}: {str(error)[:140]}"
             failed.append(f"@{username} (ID: {candidate_id}) — {detail}")
+            print(f"❌ add here: @{username} failed: {detail}")
 
+    print(f"🏁 add here done: added={len(added)} already={len(already)} failed={len(skipped) + len(failed)}")
     group_name = group_title or str(chat_id)
     report_lines = [
         f"📋 گزارش add here برای گروه: {group_name}",
